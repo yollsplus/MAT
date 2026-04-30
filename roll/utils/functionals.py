@@ -1004,6 +1004,33 @@ def compute_advantage(
     if response_mask is None:
         response_mask = data.batch["response_mask"][:, 1:]
 
+    if adv_estimator == "memrl":
+        response_level_rewards = data.batch.get("response_level_rewards")
+        if response_level_rewards is None:
+            response_level_rewards = data.batch["token_level_rewards"].sum(dim=-1)
+
+        if advantage_norm:
+            response_level_rewards = normalize_unique_values_by_player(
+                response_level_rewards, data, mode=advantage_norm
+            )
+
+        returns = response_level_rewards.unsqueeze(1).repeat(1, response_mask.shape[1])
+        advantages = returns.clone()
+
+        data.batch["raw_advantages"] = advantages
+        if whiten_advantages:
+            advantages = masked_whiten(values=advantages, mask=response_mask)
+        advantages = advantages * response_mask
+
+        if advantage_clip is not None:
+            adv_clip_frac = compute_clip_fraction(values=advantages, clip_min=-advantage_clip, clip_max=advantage_clip)
+            data.meta_info["metrics"] = {"critic/advantage_clip_frac": adv_clip_frac}
+            advantages = torch.clamp(advantages, min=-advantage_clip, max=advantage_clip)
+
+        data.batch["advantages"] = advantages
+        data.batch["returns"] = returns * response_mask
+        return data
+
     token_level_rewards = data.batch["token_level_rewards"].float()
     if whiten_rewards:
         token_level_rewards = masked_whiten(values=token_level_rewards, mask=response_mask)

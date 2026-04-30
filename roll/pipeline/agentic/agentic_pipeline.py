@@ -296,7 +296,9 @@ class AgenticPipeline(BasePipeline):
                     # (yhn) computing adv does not require group_by, so we can compute adv in the whole batch
                     with Timer(name="compute_adv", logger=None) as compute_adv_timer:
                         adv_estimator = self.pipeline_config.adv_estimator
-                        if freeze_model and adv_estimator == "gae":
+                        if freeze_model and getattr(self.pipeline_config, "memory_enabled", False):
+                            adv_estimator = "memrl"
+                        elif freeze_model and adv_estimator == "gae":
                             adv_estimator = "reinforce"
                         batch = compute_advantage(
                             data=batch,

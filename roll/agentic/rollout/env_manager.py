@@ -24,7 +24,7 @@ from roll.distributed.scheduler.generate_scheduler import GlobalCounter, Request
 from roll.distributed.scheduler.protocol import DataProto
 from roll.pipeline.agentic.agentic_config import EnvManagerConfig, AgenticConfig
 from roll.utils.constants import RAY_NAMESPACE
-from roll.utils.functionals import pad_to_length
+from roll.utils.functionals import pad_to_length, normalize_unique_values_by_player
 from roll.utils.logging import get_logger
 
 """
@@ -704,6 +704,25 @@ class EnvManager:
                 env_metric[f"env/{entry['tag']}/response_length_player_{player_id}_turn_{turn_idx}"] = turn_length
         self.rollout_cache["metrics"] = env_metric
         llm_inputs.meta_info = {"metrics": env_metric}
+
+        if self.memory_enabled and self.mode == "train":
+            social_feedback = self._compute_social_feedback(player_id=player_id, is_self_play=is_self_play)
+            intent_text = self._build_intent_text(player_id=player_id, max_turns=self.memory_intent_turns)
+            intent_emb = mock_embed(intent_text, dim=self.memory_embedding_dim)
+            experience_text = self._serialize_experience_text(player_id=player_id)
+            bank = self.memory_banks.get(player_id)
+            if bank is not None:
+                new_memory_id = bank.add_experience(
+                    intent_emb=intent_emb,
+                    experience_text=experience_text,
+                    initial_q=social_feedback,
+                )
+                used_ids = self._flatten_memory_ids(self.rollout_cache["memory_ids"].get(player_id, []))
+                bank.update_q_values(retrieved_ids=used_ids, reward=social_feedback)
+
+                llm_inputs.non_tensor_batch["memory_new_id"] = np.array([new_memory_id], dtype=object)
+                llm_inputs.non_tensor_batch["memory_updated_ids"] = np.array([used_ids], dtype=object)
+                llm_inputs.non_tensor_batch["memory_social_feedback"] = np.array([social_feedback], dtype=object)
         return llm_inputs
     
     def _update_player_history(self, player_id: int = None, num_actions_info=None, next_state_entry=None):
