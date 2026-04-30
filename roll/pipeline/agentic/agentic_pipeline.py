@@ -34,6 +34,7 @@ class AgenticPipeline(BasePipeline):
     def __init__(self, pipeline_config: AgenticConfig):
         super().__init__(pipeline_config)
         self.pipeline_config: AgenticConfig
+        self.freeze_model = getattr(self.pipeline_config, "freeze_model", False)
 
         self.pipeline_config.set_max_steps(max_steps=self.pipeline_config.max_steps)
 
@@ -44,31 +45,37 @@ class AgenticPipeline(BasePipeline):
             kl_horizon=self.pipeline_config.kl_horizon,
         )
 
-        self.actor_train: Any = Cluster(
-            name=self.pipeline_config.actor_train.name,
-            worker_cls=self.pipeline_config.actor_train.worker_cls,
-            resource_manager=self.resource_manager,
-            worker_config=self.pipeline_config.actor_train,
-        )
+        self.actor_train = None
+        self.reference = None
+        self.critic = None
+
+        if not self.freeze_model:
+            self.actor_train = Cluster(
+                name=self.pipeline_config.actor_train.name,
+                worker_cls=self.pipeline_config.actor_train.worker_cls,
+                resource_manager=self.resource_manager,
+                worker_config=self.pipeline_config.actor_train,
+            )
+            self.reference = Cluster(
+                name=self.pipeline_config.reference.name,
+                worker_cls=self.pipeline_config.reference.worker_cls,
+                resource_manager=self.resource_manager,
+                worker_config=self.pipeline_config.reference,
+            )
+            if self.pipeline_config.adv_estimator == "gae":
+                self.critic = Cluster(
+                    name=self.pipeline_config.critic.name,
+                    worker_cls=self.pipeline_config.critic.worker_cls,
+                    resource_manager=self.resource_manager,
+                    worker_config=self.pipeline_config.critic,
+                )
+
         self.actor_infer: Any = Cluster(
             name=self.pipeline_config.actor_infer.name,
             worker_cls=self.pipeline_config.actor_infer.worker_cls,
             resource_manager=self.resource_manager,
             worker_config=self.pipeline_config.actor_infer,
         )
-        self.reference: Any = Cluster(
-            name=self.pipeline_config.reference.name,
-            worker_cls=self.pipeline_config.reference.worker_cls,
-            resource_manager=self.resource_manager,
-            worker_config=self.pipeline_config.reference,
-        )
-        if self.pipeline_config.adv_estimator == "gae":
-            self.critic: Any = Cluster(
-                name=self.pipeline_config.critic.name,
-                worker_cls=self.pipeline_config.critic.worker_cls,
-                resource_manager=self.resource_manager,
-                worker_config=self.pipeline_config.critic,
-            )
 
         self.train_rollout_scheduler = RolloutScheduler(
             config=self.pipeline_config,
@@ -85,24 +92,28 @@ class AgenticPipeline(BasePipeline):
             mode="val",
         )
         refs: List[ray.ObjectRef] = []
-        refs.extend(self.actor_train.initialize(pipeline_config=self.pipeline_config, blocking=False))
-        if self.pipeline_config.adv_estimator == "gae":
-            refs.extend(self.critic.initialize(pipeline_config=self.pipeline_config, blocking=False))
+        if not self.freeze_model:
+            refs.extend(self.actor_train.initialize(pipeline_config=self.pipeline_config, blocking=False))
+            if self.pipeline_config.adv_estimator == "gae":
+                refs.extend(self.critic.initialize(pipeline_config=self.pipeline_config, blocking=False))
         ray.get(refs)
 
         self.actor_infer.initialize(pipeline_config=self.pipeline_config, blocking=True)
 
-        refs.extend(self.reference.initialize(pipeline_config=self.pipeline_config, blocking=True))
-        self.set_model_update_pair(
-            src_cluster=self.actor_train,
-            tgt_cluster=self.actor_infer,
-            frequency=self.pipeline_config.actor_train.model_update_frequency,
-        )
+        if not self.freeze_model:
+            refs = []
+            refs.extend(self.reference.initialize(pipeline_config=self.pipeline_config, blocking=True))
+            ray.get(refs)
+            self.set_model_update_pair(
+                src_cluster=self.actor_train,
+                tgt_cluster=self.actor_infer,
+                frequency=self.pipeline_config.actor_train.model_update_frequency,
+            )
 
-        if self.pipeline_config.adv_estimator == "gae":
-            self.set_checkpoint_clusters(self.actor_train, self.critic)
-        else:
-            self.set_checkpoint_clusters(self.actor_train)
+            if self.pipeline_config.adv_estimator == "gae":
+                self.set_checkpoint_clusters(self.actor_train, self.critic)
+            else:
+                self.set_checkpoint_clusters(self.actor_train)
 
         self.running = {}
 
@@ -110,6 +121,9 @@ class AgenticPipeline(BasePipeline):
     def run(self):
         # 计算tokens per second 系统吞吐
         tps_timer = _Timer(window_size=5)
+        freeze_model = self.freeze_model
+        if freeze_model and self.pipeline_config.adv_estimator == "gae":
+            logger.info("freeze_model enabled; using reinforce advantage estimator without critic.")
 
         for global_step in range(self.pipeline_config.max_steps):
             if global_step <= self.state.step:
@@ -118,12 +132,13 @@ class AgenticPipeline(BasePipeline):
             logger.info(f"pipeline rollout global step {global_step} start...")
             metrics = {}
             with tps_timer:
-                if self.pipeline_config.adv_estimator == "gae":
-                    self.critic.offload_states(blocking=True)
-                self.actor_train.offload_states(blocking=True)
+                if not freeze_model:
+                    if self.pipeline_config.adv_estimator == "gae":
+                        self.critic.offload_states(blocking=True)
+                    self.actor_train.offload_states(blocking=True)
 
-                model_update_metrics: Dict = self.model_update(global_step)
-                metrics.update(model_update_metrics)
+                    model_update_metrics: Dict = self.model_update(global_step)
+                    metrics.update(model_update_metrics)
 
                 batch: DataProto = DataProto()
                 batch.meta_info = {"global_step": global_step}
@@ -188,39 +203,46 @@ class AgenticPipeline(BasePipeline):
                 metrics.update(reduce_metrics(batch.meta_info.pop("metrics", {})))
                 batch.meta_info["global_step"] = global_step
 
-                with Timer(name="cal_ref_log_probs", logger=None) as cal_timer:
-                    ref_log_probs_refs: List[ray.ObjectRef] = self.reference.compute_log_probs(batch, blocking=False)
-                    ref_log_probs = DataProto.materialize_concat(data_refs=ref_log_probs_refs)
-                    ref_log_probs.rename(old_keys="log_probs", new_keys="ref_log_probs")
-                    batch = batch.union(ref_log_probs)
-                    avg_ref_log_prob = masked_mean(batch.batch["ref_log_probs"], batch.batch["response_mask"][:, 1:])
-                    metrics.update(reduce_metrics(ref_log_probs.meta_info.pop("metrics", {})))
-                    metrics.update({"critic/ref_log_prob/mean": avg_ref_log_prob.item()})
-                metrics["time/ref_log_probs_values_reward"] = cal_timer.last
+                if not freeze_model:
+                    with Timer(name="cal_ref_log_probs", logger=None) as cal_timer:
+                        ref_log_probs_refs: List[ray.ObjectRef] = self.reference.compute_log_probs(batch, blocking=False)
+                        ref_log_probs = DataProto.materialize_concat(data_refs=ref_log_probs_refs)
+                        ref_log_probs.rename(old_keys="log_probs", new_keys="ref_log_probs")
+                        batch = batch.union(ref_log_probs)
+                        avg_ref_log_prob = masked_mean(
+                            batch.batch["ref_log_probs"], batch.batch["response_mask"][:, 1:]
+                        )
+                        metrics.update(reduce_metrics(ref_log_probs.meta_info.pop("metrics", {})))
+                        metrics.update({"critic/ref_log_prob/mean": avg_ref_log_prob.item()})
+                    metrics["time/ref_log_probs_values_reward"] = cal_timer.last
 
-                with Timer(name="cal_old_log_probs_values", logger=None) as cal_old_logpb_timer:
-                    batch.meta_info["is_offload_states"] = False
-                    old_log_probs_refs: List[ray.ObjectRef] = self.actor_train.compute_log_probs(batch, blocking=False)
-                    if self.pipeline_config.adv_estimator == "gae":
-                        values_refs: List[ray.ObjectRef] = self.critic.compute_values(batch, blocking=False)
-                    old_log_probs = DataProto.materialize_concat(data_refs=old_log_probs_refs)
-                    if self.pipeline_config.adv_estimator == "gae":
-                        values = DataProto.materialize_concat(data_refs=values_refs)
-                        batch = batch.union(values)
-                        metrics.update(reduce_metrics(values.meta_info.pop("metrics", {})))
-                    batch.batch["old_log_probs"] = old_log_probs.batch["log_probs"]
-                    avg_old_log_prob = masked_mean(batch.batch["old_log_probs"], batch.batch["response_mask"][:, 1:])
-                    metrics.update({"critic/old_log_prob/mean": avg_old_log_prob.item()})
+                    with Timer(name="cal_old_log_probs_values", logger=None) as cal_old_logpb_timer:
+                        batch.meta_info["is_offload_states"] = False
+                        old_log_probs_refs: List[ray.ObjectRef] = self.actor_train.compute_log_probs(
+                            batch, blocking=False
+                        )
+                        if self.pipeline_config.adv_estimator == "gae":
+                            values_refs: List[ray.ObjectRef] = self.critic.compute_values(batch, blocking=False)
+                        old_log_probs = DataProto.materialize_concat(data_refs=old_log_probs_refs)
+                        if self.pipeline_config.adv_estimator == "gae":
+                            values = DataProto.materialize_concat(data_refs=values_refs)
+                            batch = batch.union(values)
+                            metrics.update(reduce_metrics(values.meta_info.pop("metrics", {})))
+                        batch.batch["old_log_probs"] = old_log_probs.batch["log_probs"]
+                        avg_old_log_prob = masked_mean(
+                            batch.batch["old_log_probs"], batch.batch["response_mask"][:, 1:]
+                        )
+                        metrics.update({"critic/old_log_prob/mean": avg_old_log_prob.item()})
 
-                    agg_entropy = agg_loss(
-                        loss_mat=old_log_probs.batch["entropy"],
-                        loss_mask=batch.batch["response_mask"][:, 1:],
-                        loss_agg_mode="token-mean",
-                    )
-                    metrics.update({"critic/entropy/mean": agg_entropy.item()})
+                        agg_entropy = agg_loss(
+                            loss_mat=old_log_probs.batch["entropy"],
+                            loss_mask=batch.batch["response_mask"][:, 1:],
+                            loss_agg_mode="token-mean",
+                        )
+                        metrics.update({"critic/entropy/mean": agg_entropy.item()})
 
-                    metrics.update(reduce_metrics(old_log_probs.meta_info.pop("metrics", {})))
-                metrics["time/old_log_probs_values"] = cal_old_logpb_timer.last
+                        metrics.update(reduce_metrics(old_log_probs.meta_info.pop("metrics", {})))
+                    metrics["time/old_log_probs_values"] = cal_old_logpb_timer.last
 
                 # 要按group by处理reward
                 # 可以tag(env_type)/traj_group_id(group)/batch(rollout_batch)... group_by计算reward/adv
@@ -273,11 +295,14 @@ class AgenticPipeline(BasePipeline):
                     # 3. compute adv in the whole batch
                     # (yhn) computing adv does not require group_by, so we can compute adv in the whole batch
                     with Timer(name="compute_adv", logger=None) as compute_adv_timer:
+                        adv_estimator = self.pipeline_config.adv_estimator
+                        if freeze_model and adv_estimator == "gae":
+                            adv_estimator = "reinforce"
                         batch = compute_advantage(
                             data=batch,
                             gamma=self.pipeline_config.gamma,
                             lambd=self.pipeline_config.lambd,
-                            adv_estimator=self.pipeline_config.adv_estimator,
+                            adv_estimator=adv_estimator,
                             advantage_clip=self.pipeline_config.advantage_clip,
                             whiten_advantages=self.pipeline_config.whiten_advantages,
                             whiten_rewards=self.pipeline_config.whiten_rewards,
@@ -301,19 +326,22 @@ class AgenticPipeline(BasePipeline):
 
                 metrics["time/adv"] = timer.last
 
-                if self.pipeline_config.adv_estimator == "gae":
-                    critic_train_metrics_refs: List[ray.ObjectRef] = self.critic.train_step(batch, blocking=False)
+                if not freeze_model:
+                    if self.pipeline_config.adv_estimator == "gae":
+                        critic_train_metrics_refs: List[ray.ObjectRef] = self.critic.train_step(batch, blocking=False)
 
-                # implement critic warmup
-                if self.pipeline_config.critic_warmup <= global_step:
-                    # update actor
-                    actor_train_metrics_refs = self.actor_train.train_step(batch, blocking=False)
-                    actor_train_metrics: DataProto = DataProto.materialize_concat(data_refs=actor_train_metrics_refs)
-                    metrics.update(reduce_metrics(actor_train_metrics.meta_info.pop("metrics", {})))
+                    # implement critic warmup
+                    if self.pipeline_config.critic_warmup <= global_step:
+                        # update actor
+                        actor_train_metrics_refs = self.actor_train.train_step(batch, blocking=False)
+                        actor_train_metrics: DataProto = DataProto.materialize_concat(
+                            data_refs=actor_train_metrics_refs
+                        )
+                        metrics.update(reduce_metrics(actor_train_metrics.meta_info.pop("metrics", {})))
 
-                if self.pipeline_config.adv_estimator == "gae":
-                    critic_train_metrics = DataProto.materialize_concat(data_refs=critic_train_metrics_refs)
-                    metrics.update(reduce_metrics(critic_train_metrics.meta_info.pop("metrics", {})))
+                    if self.pipeline_config.adv_estimator == "gae":
+                        critic_train_metrics = DataProto.materialize_concat(data_refs=critic_train_metrics_refs)
+                        metrics.update(reduce_metrics(critic_train_metrics.meta_info.pop("metrics", {})))
                 tps_timer.push_units_processed(n=torch.sum(batch.batch["attention_mask"]).detach().item())
 
             data_metrics = compute_data_metrics(batch=batch)

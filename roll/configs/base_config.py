@@ -69,6 +69,10 @@ class BaseConfig:
         default=500,
         metadata={"help": "If > 0: set total number of pipeline steps"},
     )
+    freeze_model: bool = field(
+        default=False,
+        metadata={"help": "Freeze LLM and disable training updates (pure inference + rollout)."},
+    )
     save_steps: int = field(
         default=50,
         metadata={"help": "Save checkpoint every X update steps."}

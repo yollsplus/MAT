@@ -65,6 +65,9 @@ class ActorWorker(Worker):
         """
         return DataProto(meta_info={'metrics': metrics})
         """
+        if getattr(self.pipeline_config, "freeze_model", False):
+            self.logger.info(f"{self.worker_name} freeze_model enabled, skip train_step")
+            return DataProto(meta_info={"metrics": {"actor/train_skipped": 1}})
         global_step = data.meta_info.get("global_step", 0)
         is_offload_states = data.meta_info.get("is_offload_states", True)
         metrics = {}
