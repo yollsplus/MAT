@@ -1,4 +1,5 @@
 import copy
+import os
 import re
 import time
 import traceback
@@ -18,6 +19,7 @@ from tensordict import TensorDict
 from transformers import AutoTokenizer, PreTrainedTokenizer, ProcessorMixin
 
 from roll.agentic.env import REGISTERED_ENVS, REGISTERED_ENV_CONFIGS
+from roll.agentic.memory.memory_bank import SocialMemoryBank, mock_embed
 from roll.distributed.scheduler.generate_scheduler import GlobalCounter, RequestScheduler
 from roll.distributed.scheduler.protocol import DataProto
 from roll.pipeline.agentic.agentic_config import EnvManagerConfig, AgenticConfig
@@ -218,6 +220,34 @@ class EnvManager:
 
         print(f"Length reward scale: {self.length_reward_scale}")  # For debugging
 
+        self.memory_enabled = getattr(self.pipeline_config, "memory_enabled", False)
+        self.memory_banks = {}
+        if self.memory_enabled:
+            db_path = getattr(self.pipeline_config, "memory_db_path", None)
+            if not db_path:
+                db_path = os.path.join(self.pipeline_config.output_dir, "memory", "social_memory.sqlite3")
+            db_dir = os.path.dirname(db_path)
+            if db_dir:
+                os.makedirs(db_dir, exist_ok=True)
+            self.memory_db_path = db_path
+            self.memory_top_k1 = getattr(self.pipeline_config, "memory_top_k1", 50)
+            self.memory_top_k2 = getattr(self.pipeline_config, "memory_top_k2", 5)
+            self.memory_alpha = getattr(self.pipeline_config, "memory_alpha", 0.1)
+            self.memory_embedding_dim = getattr(self.pipeline_config, "memory_embedding_dim", 128)
+            self.memory_intent_turns = getattr(self.pipeline_config, "memory_intent_turns", 3)
+            self.memory_banks[0] = SocialMemoryBank(
+                db_path=db_path,
+                player_id=0,
+                embedding_dim=self.memory_embedding_dim,
+                alpha=self.memory_alpha,
+            )
+            self.memory_banks[1] = SocialMemoryBank(
+                db_path=db_path,
+                player_id=1,
+                embedding_dim=self.memory_embedding_dim,
+                alpha=self.memory_alpha,
+            )
+
     def reset(self):
         entry = self.env_entry
         is_self_play = entry["env"].built_in_opponent == "none"
@@ -236,6 +266,9 @@ class EnvManager:
                 "frames": [],
                 "is_self_play": is_self_play,
                 "current_player": current_player,
+                "memory_ids": {0: [], 1: []},
+                "last_memory_context": {0: "", 1: ""},
+                "last_memory_ids": {0: [], 1: []},
             }
 
         seed = self.group_seed + self.episode_id
@@ -414,10 +447,11 @@ class EnvManager:
         self.process_input_queue_thread.join()
 
     def get_lm_input(self, env_output, prepare_for_update: bool) -> DataProto:
+        player_id = env_output["current_player"]
         llm_input_texts, messages_list = self._format_messages(
             prepare_for_update=prepare_for_update,
             use_raw_llm_response=False,
-            player_id=env_output["current_player"],
+            player_id=player_id,
         )
         # print(f"player_id: {env_output['current_player']}, lm_input_texts: {llm_input_texts}")
         inputs = self.tokenizer(
@@ -443,6 +477,9 @@ class EnvManager:
                 "tags": np.array([env_output["tag"]], dtype=object),
             }
         )
+        if self.memory_enabled:
+            memory_ids = self.rollout_cache["last_memory_ids"].get(player_id, [])
+            llm_inputs.non_tensor_batch["memory_ids"] = np.array([memory_ids], dtype=object)
         return llm_inputs
 
     def get_env_input(self, lm_output: DataProto, current_sequence_length: int) -> Dict:
@@ -594,6 +631,9 @@ class EnvManager:
                 "frames": np.array([self.rollout_cache["frames"]], dtype=object),
             }
         )
+        if self.memory_enabled:
+            memory_ids = self.rollout_cache["memory_ids"].get(player_id, [])
+            llm_inputs.non_tensor_batch["memory_ids"] = np.array([memory_ids], dtype=object)
         # pad to response length
         llm_inputs.batch["llm_response_mask"] = response_mask
         llm_inputs.batch["non_prompt_mask"] = non_prompt_mask
@@ -774,6 +814,60 @@ class EnvManager:
                 if not self.env_entry["status"].terminated and not self.env_entry["status"].truncated:
                     self._update_player_history(turn['next_player'], None, next_state_entry)
 
+    def _build_intent_text(self, player_id: int, max_turns: int) -> str:
+        history_key = f"player_{player_id}_history"
+        history = self.rollout_cache.get(history_key, [])
+        if not history:
+            history = self.rollout_cache.get("history", [])
+        recent = history[-max_turns:]
+        parts = []
+        for item in recent:
+            if "state" in item:
+                parts.append(f"STATE: {item['state']}")
+            if "actions" in item:
+                parts.append(f"ACTION: {item['actions']}")
+            if "reward" in item:
+                parts.append(f"REWARD: {item['reward']}")
+
+        teammate_key = f"player_{1 - player_id}_history"
+        teammate_hist = self.rollout_cache.get(teammate_key, [])
+        if teammate_hist:
+            teammate_last = teammate_hist[-1]
+            if "actions" in teammate_last:
+                parts.append(f"TEAMMATE_ACTION: {teammate_last['actions']}")
+
+        return "\n".join(parts)
+
+    def _retrieve_memory_context(self, player_id: int) -> Tuple[str, List[int]]:
+        if not self.memory_enabled:
+            return "", []
+        bank = self.memory_banks.get(player_id)
+        if bank is None:
+            return "", []
+
+        intent_text = self._build_intent_text(player_id=player_id, max_turns=self.memory_intent_turns)
+        intent_emb = mock_embed(intent_text, dim=self.memory_embedding_dim)
+        results = bank.retrieve_context(
+            current_intent_emb=intent_emb,
+            top_k1=self.memory_top_k1,
+            top_k2=self.memory_top_k2,
+        )
+        if not results:
+            return "", []
+
+        success = [item for item in results if item["q_value"] >= 0]
+        failed = [item for item in results if item["q_value"] < 0]
+        parts = []
+        if success:
+            parts.append("[Social Context: Successful Experiences]")
+            for item in success:
+                parts.append(f"- {item['experience']} (Q={item['q_value']:.3f})")
+        if failed:
+            parts.append("[Social Context: Failed Experiences]")
+            for item in failed:
+                parts.append(f"- {item['experience']} (Q={item['q_value']:.3f})")
+        return "\n".join(parts), [item["id"] for item in results]
+
     def _format_messages(self, prepare_for_update: bool, use_raw_llm_response: bool, player_id: int = 0):
         history_key = "history"
 
@@ -787,6 +881,21 @@ class EnvManager:
             think=self.pipeline_config.enable_think,
             player_id=player_id,
         )
+
+        memory_context = ""
+        if self.memory_enabled and not use_raw_llm_response:
+            if not prepare_for_update:
+                memory_context, memory_ids = self._retrieve_memory_context(player_id)
+                with self.internal_lock:
+                    self.rollout_cache["last_memory_context"][player_id] = memory_context
+                    self.rollout_cache["last_memory_ids"][player_id] = memory_ids
+                    self.rollout_cache["memory_ids"][player_id].append(memory_ids)
+            else:
+                with self.internal_lock:
+                    memory_context = self.rollout_cache["last_memory_context"].get(player_id, "")
+
+        if memory_context:
+            prefix_prompt["system"] = f"{prefix_prompt['system']}\n\n{memory_context}"
         messages = [
             {"role": "system", "content": prefix_prompt["system"]},
             {"role": "user", "content": prefix_prompt["user"]},
