@@ -12,12 +12,19 @@ logger = get_logger()
 @dataclass
 class StrategyArguments:
     strategy_name: Literal[
-        "deepspeed_train", "hf_infer", "deepspeed_infer", "vllm", "sglang", "megatron_infer", "megatron_train"
+        "deepspeed_train",
+        "hf_infer",
+        "deepspeed_infer",
+        "vllm",
+        "sglang",
+        "megatron_infer",
+        "megatron_train",
+        "api_infer",
     ] = field(
         default="deepspeed_train",
         metadata={
             "help": "The name of the strategy. Options: 'deepspeed_train', 'hf_infer', 'deepspeed_infer', 'vllm', 'sglang', "
-            "'megatron_infer', 'megatron_train'."
+            "'megatron_infer', 'megatron_train', 'api_infer'."
         },
     )
     strategy_config: Optional[Dict] = field(
@@ -90,6 +97,10 @@ class WorkerConfig:
     def __post_init__(self):
 
         if self.strategy_args is not None:
+            if self.strategy_args.strategy_name == "api_infer":
+                # API inference does not require GPU placement.
+                self.device_mapping = None
+                self.num_gpus_per_worker = 0
             if self.strategy_args.strategy_name not in ["hf_infer", "vllm", "sglang"] and self.num_gpus_per_worker > 1:
                 logger.info(
                     f"strategy_name={self.strategy_args.strategy_name}, force set num_gpus_per_worker={self.num_gpus_per_worker} to 1."
@@ -114,6 +125,8 @@ class WorkerConfig:
             self.world_size = len(self.device_mapping) // self.num_gpus_per_worker
         else:
             self.num_gpus_per_worker = 0
+            if self.world_size is None:
+                self.world_size = 1
 
         self.resource_placement_groups: Optional[List[Dict]] = None
         self.checkpoint_config: Optional[Dict] = None

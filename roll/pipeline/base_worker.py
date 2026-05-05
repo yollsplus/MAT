@@ -54,11 +54,12 @@ class ActorWorker(Worker):
 
         self.strategy.offload_states()
 
-        # Cuda must have been initialized when calling torch.cuda.reset_max_memory_allocated
-        # with arguments (inside state_offload_manager). We explicitly init cuda here because
-        # current process is used as engine client when using vllm v1 engine, and
-        # there is no chance to init cuda context.
-        torch.cuda.init()
+        if getattr(self.strategy, "uses_cuda", True):
+            # Cuda must have been initialized when calling torch.cuda.reset_max_memory_allocated
+            # with arguments (inside state_offload_manager). We explicitly init cuda here because
+            # current process is used as engine client when using vllm v1 engine, and
+            # there is no chance to init cuda context.
+            torch.cuda.init()
 
     @register(dispatch_mode=Dispatch.DP_MP_DISPATCH_FIRST)
     def train_step(self, data: DataProto):
@@ -138,15 +139,29 @@ class ActorWorker(Worker):
         self.logger.info(f"{self.worker_name} generate global step {global_step}")
 
         metrics = {}
-        with state_offload_manger(
-            strategy=self.strategy,
-            metrics=metrics,
-            metric_infix=f"{self.cluster_name}/generate",
-            is_offload_states=is_offload_states,
-        ):
-            data = data.to("cuda")
-            data.meta_info["micro_batch_size"] = self.worker_config.infer_batch_size
+        if getattr(self.strategy, "uses_cuda", True):
+            with state_offload_manger(
+                strategy=self.strategy,
+                metrics=metrics,
+                metric_infix=f"{self.cluster_name}/generate",
+                is_offload_states=is_offload_states,
+            ):
+                data = data.to("cuda")
+                data.meta_info["micro_batch_size"] = self.worker_config.infer_batch_size
 
+                output = self.strategy.generate(batch=data, generation_config=generation_config)
+                output = postprocess_generate(
+                    prompts=data,
+                    output=output,
+                    num_return_sequences=generation_config["num_return_sequences"],
+                    sequence_length=self.pipeline_config.sequence_length,
+                    eos_token_id=self.tokenizer.eos_token_id,
+                    pad_token_id=self.tokenizer.pad_token_id,
+                )
+                data.to("cpu")
+                output = output.to("cpu")
+        else:
+            data.meta_info["micro_batch_size"] = self.worker_config.infer_batch_size
             output = self.strategy.generate(batch=data, generation_config=generation_config)
             output = postprocess_generate(
                 prompts=data,
@@ -156,7 +171,6 @@ class ActorWorker(Worker):
                 eos_token_id=self.tokenizer.eos_token_id,
                 pad_token_id=self.tokenizer.pad_token_id,
             )
-            data.to("cpu")
             output = output.to("cpu")
 
         output.meta_info = {"metrics": metrics}
@@ -176,14 +190,17 @@ class ActorWorker(Worker):
 
         self.response_callback_refs = []
         self.server_metrics = {}
-        self.offload_manager = state_offload_manger(
-            strategy=self.strategy,
-            metrics=self.server_metrics,
-            metric_infix=f"{self.cluster_name}/generate",
-            is_offload_states=is_offload_states,
-            load_kwargs={"include": [OffloadStateType.model_params]},
-        )
-        self.offload_manager.__enter__()
+        if getattr(self.strategy, "uses_cuda", True):
+            self.offload_manager = state_offload_manger(
+                strategy=self.strategy,
+                metrics=self.server_metrics,
+                metric_infix=f"{self.cluster_name}/generate",
+                is_offload_states=is_offload_states,
+                load_kwargs={"include": [OffloadStateType.model_params]},
+            )
+            self.offload_manager.__enter__()
+        else:
+            self.offload_manager = None
         self.thread_server = threading.Thread(
             target=self.strategy.start_server, kwargs=dict(data=data, request_complete_callback=self.request_complete)
         )
@@ -200,7 +217,8 @@ class ActorWorker(Worker):
         self.thread_server.join()
         self.thread_server = None
         self.response_call_back_fns.clear()
-        self.offload_manager.__exit__(None, None, None)
+        if self.offload_manager is not None:
+            self.offload_manager.__exit__(None, None, None)
         ray.get(self.response_callback_refs)
         self.response_callback_refs.clear()
 
