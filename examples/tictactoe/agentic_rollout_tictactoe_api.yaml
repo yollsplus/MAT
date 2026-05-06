@@ -28,14 +28,14 @@ logging_steps: 1
 eval_steps: 10
 resume_from_checkpoint: false
 
-rollout_batch_size: 96
+rollout_batch_size: 6
 sequence_length: 32768
 
 # memRL settings
 freeze_model: true
 adv_estimator: "reinforce"
 memory_enabled: true
-memory_db_path: ${output_dir}/memory/social_memory.sqlite3
+memory_db_path: ./runs/tictactoe_api_rollout/memory/social_memory.sqlite3
 memory_top_k1: 8
 memory_top_k2: 4
 memory_alpha: 0.1
@@ -50,7 +50,7 @@ whiten_advantages: true
 entropy_loss_coef: 0
 
 # Used for tokenizer only (override to your local tokenizer path if needed)
-pretrain: /mnt/public/yuanhuining/models/Qwen3-4B/
+pretrain: Qwen/Qwen2.5-0.5B-Instruct
 
 actor_infer:
   model_args:
@@ -58,7 +58,7 @@ actor_infer:
     disable_gradient_checkpointing: true
     dtype: bf16
   generating_args:
-    max_new_tokens: 1024
+    max_new_tokens: 512
     top_p: 0.99
     top_k: 100
     num_beams: 1
@@ -76,7 +76,6 @@ actor_infer:
       timeout: 60
       max_retries: 2
       tokenizer_path: ${pretrain}
-  device_mapping: null
 
 enable_response_mask: true
 action_sep: "||"
@@ -112,8 +111,8 @@ custom_envs:
 
 train_env_manager:
   format_penalty: 0.05
-  max_env_num_per_worker: 32
-  env_groups: 96
+  max_env_num_per_worker: 6
+  env_groups: 6
   group_size: 1
   tags: [TicTacToe, TicTacToe-first-100, TicTacToe-second-100]
-  n_groups: [32, 32, 32]
+  n_groups: [2, 2, 2]

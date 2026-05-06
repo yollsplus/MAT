@@ -122,6 +122,27 @@ class AgenticConfig(BaseConfig):
         metadata={"help": "Special tokens."},
     )
     max_steps_per_traj: int = field(default=10, metadata={"help": "Max steps per trajectory."})
+    generate_opt_level: int = field(
+        default=1,
+        metadata={
+            "help": "generate optimizing level: 0 use base batch generate interface, 1 use scheduler process requests"
+        },
+    )
+    is_num_return_sequences_expand: bool = field(
+        default=False,
+        metadata={"help": "whether replicate `num_return_sequences` times in prompts or not."}
+    )
+    max_running_requests: int = field(
+        default=128,
+        metadata={"help": "The maximum number of running requests."}
+    )
+    is_use_additional_prompts: bool = field(
+        default=False,
+        metadata={"help": "Whether to use additional prompts or not."}
+    )
+    max_additional_running_prompts: int = field(
+        default=16, metadata={"help": "The additional number of prompts running beyond batch_size."}
+    )
 
     # role related
     pretrain: str = field(

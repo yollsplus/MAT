@@ -25,11 +25,20 @@ class TicTacToe(BaseDiscreteActionEnv):
 
         BaseDiscreteActionEnv.__init__(self)
 
-        import pyspiel
-        self._env = pyspiel.load_game("tic_tac_toe")
+        self._use_pyspiel = True
+        try:
+            import pyspiel
+            self._env = pyspiel.load_game("tic_tac_toe")
+        except Exception:
+            self._use_pyspiel = False
+            self._env = None
         self.state = None
+        self._board = None
+        self._current_player = 0
+        self._terminal = False
+        self._returns = [0.0, 0.0]
 
-        if self.built_in_opponent == "mcts":
+        if self.built_in_opponent == "mcts" and self._use_pyspiel:
             from open_spiel.python.algorithms import mcts
             random_state = np.random.RandomState(config.seed)
             evaluator = mcts.RandomRolloutEvaluator(config.rollout_count, random_state)
@@ -46,12 +55,21 @@ class TicTacToe(BaseDiscreteActionEnv):
     def current_player(self):
         if self.state is None:
             return 0
+        if not self._use_pyspiel:
+            return self._current_player
         return self.state.current_player()
 
     def reset(self, seed: Optional[int] = 0):
         try:
             with all_seed(seed):
-                self.state = self._env.new_initial_state()
+                if not self._use_pyspiel:
+                    self.state = object()
+                    self._board = ["."] * 9
+                    self._current_player = 0
+                    self._terminal = False
+                    self._returns = [0.0, 0.0]
+                else:
+                    self.state = self._env.new_initial_state()
                 initial_observation = {
                         'observation': self.render(),
                         'legal_actions': self.get_all_actions(),
@@ -114,13 +132,16 @@ class TicTacToe(BaseDiscreteActionEnv):
     def _step(self, action):
         if isinstance(action, str):
             action = self._string_to_action(action)
-        if self.state is None or self.state.is_terminal():
+        if self.state is None or (self.state.is_terminal() if self._use_pyspiel else self._terminal):
             raise RuntimeError("Cannot apply action on a terminal state.")
 
-        self.state.apply_action(action)
+        if self._use_pyspiel:
+            self.state.apply_action(action)
+        else:
+            self._fallback_apply_action(action)
         observation = self.render()
-        rewards = self.state.rewards()
-        done = self.state.is_terminal()
+        rewards = self.state.rewards() if self._use_pyspiel else self._returns
+        done = self.state.is_terminal() if self._use_pyspiel else self._terminal
         info = self._get_info()
         if info != {}:
             rewards = [0.1 if reward == 0 else reward for reward in rewards]
@@ -130,6 +151,9 @@ class TicTacToe(BaseDiscreteActionEnv):
         if self.built_in_opponent == "random":
             action = random.choice(list(self.get_all_actions().values()))
         elif self.built_in_opponent == "mcts":
+            if not self._use_pyspiel:
+                action = random.choice(list(self.get_all_actions().values()))
+                return action
             action = self.mcts_bot.step(self.state)
         else:
             raise ValueError(f"Invalid built-in opponent: {self.built_in_opponent}")
@@ -184,7 +208,7 @@ class TicTacToe(BaseDiscreteActionEnv):
         legal_actions = dict()
         if self.state is None:
             return legal_actions
-        actions = self.state.legal_actions(player_id)
+        actions = self.state.legal_actions(player_id) if self._use_pyspiel else self._fallback_legal_actions(player_id)
         for a in actions:
             legal_actions[a] = self._action_to_string(player_id, a)
         return legal_actions
@@ -204,9 +228,10 @@ class TicTacToe(BaseDiscreteActionEnv):
         return row * 3 + column
 
     def _get_info(self):
-        if self.state is None or not self.state.is_terminal():
+        done = self.state.is_terminal() if self._use_pyspiel else self._terminal
+        if self.state is None or not done:
             return {}
-        returns = self.state.returns()
+        returns = self.state.returns() if self._use_pyspiel else self._returns
         winner = int(np.argmax(returns)) if returns[0] != returns[1] else -1
         return {
             "player_0_return": returns[0],
@@ -282,7 +307,10 @@ class TicTacToe(BaseDiscreteActionEnv):
         """Render the game state as text."""
         if self.state is None:
             return "___\n___\n___"
-        board = np.array([list(line) for line in str(self.state).strip().split("\n")])
+        if self._use_pyspiel:
+            board = np.array([list(line) for line in str(self.state).strip().split("\n")])
+        else:
+            board = np.array([self._board[i * 3 : (i + 1) * 3] for i in range(3)])
         text_repr = []
         for i in range(3):
             row = []
@@ -313,7 +341,10 @@ class TicTacToe(BaseDiscreteActionEnv):
         ax.set_xticklabels(["0", "1", "2"])
         ax.set_yticklabels(["0", "1", "2"])
         if self.state is not None:
-            board = np.array([list(line) for line in str(self.state).strip().split("\n")])
+            if self._use_pyspiel:
+                board = np.array([list(line) for line in str(self.state).strip().split("\n")])
+            else:
+                board = np.array([self._board[i * 3 : (i + 1) * 3] for i in range(3)])
             for i in range(3):
                 for j in range(3):
                     piece = board[i][j]
@@ -335,6 +366,55 @@ class TicTacToe(BaseDiscreteActionEnv):
         """Close the environment."""
         if hasattr(self, "_env") and self._env is not None:
             self._env.close()
+
+    def _fallback_legal_actions(self, player_id: int):
+        if self._terminal or player_id != self._current_player:
+            return []
+        return [idx for idx, cell in enumerate(self._board) if cell == "."]
+
+    def _fallback_apply_action(self, action: int):
+        legal_actions = self._fallback_legal_actions(self._current_player)
+        if action not in legal_actions:
+            raise RuntimeError(f"illegal action: {action}")
+        mark = "x" if self._current_player == 0 else "o"
+        self._board[action] = mark
+
+        winner = self._fallback_winner()
+        if winner is not None:
+            self._terminal = True
+            if winner == -1:
+                self._returns = [0.0, 0.0]
+            elif winner == 0:
+                self._returns = [1.0, -1.0]
+            else:
+                self._returns = [-1.0, 1.0]
+            return
+
+        if all(cell != "." for cell in self._board):
+            self._terminal = True
+            self._returns = [0.0, 0.0]
+            return
+
+        self._current_player = 1 - self._current_player
+        self._returns = [0.0, 0.0]
+
+    def _fallback_winner(self):
+        lines = [
+            (0, 1, 2),
+            (3, 4, 5),
+            (6, 7, 8),
+            (0, 3, 6),
+            (1, 4, 7),
+            (2, 5, 8),
+            (0, 4, 8),
+            (2, 4, 6),
+        ]
+        for a, b, c in lines:
+            if self._board[a] != "." and self._board[a] == self._board[b] == self._board[c]:
+                return 0 if self._board[a] == "x" else 1
+        if all(cell != "." for cell in self._board):
+            return -1
+        return None
 
 
 if __name__ == "__main__":

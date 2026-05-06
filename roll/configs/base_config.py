@@ -213,6 +213,9 @@ class BaseConfig:
             if isinstance(attribute, WorkerConfig):
                 if attribute.device_mapping is not None:
                     total_devices.extend(attribute.device_mapping)
+        if not total_devices:
+            self.num_nodes = 1
+            return
         max_gpu_num = max(total_devices)
         if max_gpu_num <= self.num_gpus_per_node:
             self.num_nodes = 1

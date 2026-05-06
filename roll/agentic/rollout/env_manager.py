@@ -833,6 +833,52 @@ class EnvManager:
                 if not self.env_entry["status"].terminated and not self.env_entry["status"].truncated:
                     self._update_player_history(turn['next_player'], None, next_state_entry)
 
+    def _compute_social_feedback(self, player_id: int, is_self_play: bool) -> float:
+        history_key = f"player_{player_id}_history" if is_self_play else "history"
+        history = self.rollout_cache.get(history_key, [])
+        rewards = [float(item.get("reward", 0.0)) for item in history if "reward" in item]
+        return float(sum(rewards))
+
+    def _serialize_experience_text(self, player_id: int) -> str:
+        history_key = f"player_{player_id}_history"
+        history = self.rollout_cache.get(history_key, [])
+        if not history:
+            history = self.rollout_cache.get("history", [])
+
+        parts = [f"player={player_id}"]
+        for idx, item in enumerate(history[-self.memory_intent_turns :], start=1):
+            state = item.get("state")
+            action = item.get("actions")
+            reward = item.get("reward")
+            if state is not None:
+                parts.append(f"turn_{idx}_state={state}")
+            if action is not None:
+                parts.append(f"turn_{idx}_action={action}")
+            if reward is not None:
+                parts.append(f"turn_{idx}_reward={reward}")
+        parts.append(f"episode_return={self._compute_social_feedback(player_id, self.rollout_cache['is_self_play'])}")
+        return "\n".join(parts)
+
+    def _flatten_memory_ids(self, memory_ids) -> List[int]:
+        flat_ids = []
+
+        def visit(value):
+            if value is None:
+                return
+            if isinstance(value, np.ndarray):
+                value = value.tolist()
+            if isinstance(value, (list, tuple, set)):
+                for item in value:
+                    visit(item)
+                return
+            try:
+                flat_ids.append(int(value))
+            except (TypeError, ValueError):
+                return
+
+        visit(memory_ids)
+        return list(dict.fromkeys(flat_ids))
+
     def _build_intent_text(self, player_id: int, max_turns: int) -> str:
         history_key = f"player_{player_id}_history"
         history = self.rollout_cache.get(history_key, [])
